@@ -4858,12 +4858,14 @@ function captureClosures(
         4_096,
         `${field}.reachableModuleCount`,
       );
+      const reachableSnapshot = snapshotExactArray(
+        row.reachableModuleIndexes,
+        reachableModuleCount,
+        `${field}.reachableModuleIndexes`,
+      );
+      let previousReachableModuleIndex = -1;
       const reachableModuleIndexes = Object.freeze(
-        snapshotExactArray(
-          row.reachableModuleIndexes,
-          reachableModuleCount,
-          `${field}.reachableModuleIndexes`,
-        ).map((value, reachableIndex) => {
+        reachableSnapshot.map((value, reachableIndex) => {
           const parsed = parseNonNegativeSafeInteger(
             value,
             `${field}.reachableModuleIndexes[${reachableIndex}]`,
@@ -4873,15 +4875,9 @@ function captureClosures(
               `${field}.reachableModuleIndexes[${reachableIndex}]`,
               "must select an existing module",
             );
-          const previous =
-            reachableIndex > 0
-              ? parseNonNegativeSafeInteger(
-                  (row.reachableModuleIndexes as unknown[])[reachableIndex - 1],
-                  `${field}.reachableModuleIndexes[${reachableIndex - 1}]`,
-                )
-              : -1;
-          if (parsed <= previous)
+          if (parsed <= previousReachableModuleIndex)
             reject(`${field}.reachableModuleIndexes`, "must be unique ascending indexes");
+          previousReachableModuleIndex = parsed;
           return parsed;
         }),
       );
