@@ -292,6 +292,50 @@ function surfaceFixture(): {
   };
 }
 
+function surfaceFixtureWithNullOperations(operationCount: number): Record<string, unknown> {
+  const paths = Array.from(
+    { length: operationCount },
+    (_, index) => `/${String(index).padStart(2, "0")}`,
+  );
+  const document = `{"openapi":"3.1.0","paths":{${paths
+    .map((path) => `${JSON.stringify(path)}:{"get":{}}`)
+    .join(",")}}}`;
+  const documentBytes = new TextEncoder().encode(document);
+  const operations = paths.map((path, operationIndex) => {
+    const prefix = `${JSON.stringify(path)}:{"get":`;
+    const rawOperationByteOffset = document.indexOf(prefix) + prefix.length;
+    const rawOperationByteLength = 2;
+    const preimage = {
+      operationIndex,
+      nativeMethod: "GET" as const,
+      canonicalPathTemplate: path,
+      operationId: null,
+      rawOperationByteOffset,
+      rawOperationByteLength,
+      rawOperationSha256: sha(
+        documentBytes.slice(
+          rawOperationByteOffset,
+          rawOperationByteOffset + rawOperationByteLength,
+        ),
+      ),
+    };
+    return { ...preimage, operationDigest: jsonOperationDigest(preimage) };
+  });
+  return {
+    ...surfaceFixture().value,
+    documentByteLength: documentBytes.byteLength,
+    documentRawSha256: sha(documentBytes),
+    documentBytes,
+    operationCount: operations.length,
+    operations,
+    operationVectorDigest: canonicalDigest((writer) => {
+      writer.str("remote-claw/native-generated-openapi-operation-vector/v1");
+      writer.uint(operations.length);
+      for (const operation of operations) writeDigest(writer, operation.operationDigest);
+    }),
+  };
+}
+
 const TEST_PN = "remote-claw/opencode-front-door-path-normalization/v1";
 const TEST_Q0 = "remote-claw/http-empty-query/v1";
 const TEST_HD = "remote-claw/opencode-directory-header/v1";
@@ -898,7 +942,9 @@ function normalizedMetafileBytes(
   return new Uint8Array(writer.finish());
 }
 
-async function buildManifestFixture(): Promise<FrontDoorBuildClosureManifestV1> {
+async function buildManifestFixture(
+  entryDependencies: readonly number[] = [0, 1, 2],
+): Promise<FrontDoorBuildClosureManifestV1> {
   const releaseBytes = await encodeE1b3PrivateRootPlatformManifest(await platformFixture("arm64"));
   const ciBytes = await encodeE1b3PrivateRootPlatformManifest(await platformFixture("x64"));
   const lengths = [
@@ -975,7 +1021,7 @@ async function buildManifestFixture(): Promise<FrontDoorBuildClosureManifestV1> 
     buildModule(0, "src/authorization/a.ts", []),
     buildModule(1, "src/listeners/a.ts", []),
     buildModule(2, "src/targets/a.ts", []),
-    buildModule(3, "src/front-door.ts", [0, 1, 2]),
+    buildModule(3, "src/front-door.ts", entryDependencies),
   ];
   const moduleVectorDigest = canonicalDigest((writer) => {
     writer.str("remote-claw/front-door-build-module-vector/v1");
@@ -1166,6 +1212,71 @@ describe("A1.8a1-E1b3a listener evidence codecs", () => {
     }
   });
 
+  it("orders ELF dependency ordinals numerically across the safe-integer range", async () => {
+    const base = await platformFixture("arm64");
+    const need = (
+      needIndex: number,
+      consumerIndex: number,
+      dependencyKind: "interpreter" | "needed",
+      dependencyOrdinal: number,
+    ): E1b3PrivateRootPlatformManifestV1["elfNeeds"][number] => {
+      const consumer = required(base.elfConsumers[consumerIndex], `elfConsumers[${consumerIndex}]`);
+      const preimage = {
+        needIndex,
+        consumerKind: "root_consumer" as const,
+        consumerIndex,
+        consumerDigest: consumer.consumerDigest,
+        dependencyOrdinal,
+        dependencyKind,
+        neededName: dependencyKind === "interpreter" ? "" : "ld.so",
+        runtimeFileIndex: 0,
+      };
+      return {
+        ...preimage,
+        needDigest: canonicalDigest((writer) => {
+          writer.str("remote-claw/e1b3-private-root-elf-need/v1");
+          writer.uint(preimage.needIndex);
+          writer.str(preimage.consumerKind);
+          writer.uint(preimage.consumerIndex);
+          writeDigest(writer, preimage.consumerDigest);
+          writer.uint(preimage.dependencyOrdinal);
+          writer.str(preimage.dependencyKind);
+          writer.str(preimage.neededName);
+          writer.uint(preimage.runtimeFileIndex);
+        }),
+      };
+    };
+    const manifestWithOrdinals = (
+      first: number,
+      second: number,
+    ): E1b3PrivateRootPlatformManifestV1 => {
+      const needs = [
+        need(0, 0, "interpreter", 0),
+        need(1, 0, "needed", first),
+        need(2, 0, "needed", second),
+        need(3, 1, "interpreter", 0),
+        need(4, 2, "interpreter", 0),
+      ];
+      return {
+        ...base,
+        elfNeedCount: needs.length,
+        elfNeeds: needs,
+        elfNeedVectorDigest: canonicalDigest((writer) => {
+          writer.str("remote-claw/e1b3-private-root-elf-need-vector/v1");
+          writer.uint(needs.length);
+          for (const item of needs) writeDigest(writer, item.needDigest);
+        }),
+      };
+    };
+
+    await expect(
+      parseE1b3PrivateRootPlatformManifest(manifestWithOrdinals(999_999, 1_000_000)),
+    ).resolves.toMatchObject({ elfNeedCount: 5 });
+    await expect(
+      parseE1b3PrivateRootPlatformManifest(manifestWithOrdinals(1_000_000, 999_999)),
+    ).rejects.toThrow(/consumer\/dependency order/);
+  });
+
   it("round-trips the build closure and rejects stale module commitments", async () => {
     const fixture = await buildManifestFixture();
     const parsed = await parseFrontDoorBuildClosureManifest(fixture);
@@ -1193,6 +1304,24 @@ describe("A1.8a1-E1b3a listener evidence codecs", () => {
     await expect(parseFrontDoorBuildClosureManifest(stale)).rejects.toThrow(/moduleDigest/);
   });
 
+  it("orders build dependencies only from the snapshotted vector", async () => {
+    const fixture = await buildManifestFixture([0, 2, 1]);
+    const entry = required(fixture.modules[3], "modules[3]");
+    const dependencyIndexes = new Proxy([...entry.dependencyIndexes], {
+      get(target, property, receiver) {
+        if (property === "0" || property === "1" || property === "2") return 0;
+        return Reflect.get(target, property, receiver) as unknown;
+      },
+    });
+    const hostile = {
+      ...fixture,
+      modules: fixture.modules.map((module) =>
+        module.moduleIndex === entry.moduleIndex ? { ...module, dependencyIndexes } : module,
+      ),
+    };
+    await expect(encodeFrontDoorBuildClosureManifest(hostile)).rejects.toThrow(/ascending/);
+  });
+
   it("extracts S operations from raw byte spans and round-trips canonical bytes", async () => {
     const selected = surfaceFixture();
     const parsed = await parseNativeGeneratedOpenApiSurface(selected.value);
@@ -1213,6 +1342,12 @@ describe("A1.8a1-E1b3a listener evidence codecs", () => {
     const artifact = await canonicalNativeGeneratedOpenApiSurfaceArtifact(selected.value);
     expect(artifact.commitment.role).toBe("listener.generated_surface");
     expect(artifact.commitment.byteLength).toBe(bytes.byteLength);
+
+    const manyOperations = surfaceFixtureWithNullOperations(80);
+    const manyBytes = await encodeNativeGeneratedOpenApiSurface(manyOperations);
+    await expect(decodeNativeGeneratedOpenApiSurface(manyBytes)).resolves.toMatchObject({
+      operationCount: 80,
+    });
   });
 
   it("rejects duplicate decoded JSON keys, BOM, wrong spans, and post-call mutation", async () => {

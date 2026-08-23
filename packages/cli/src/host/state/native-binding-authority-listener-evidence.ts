@@ -783,7 +783,9 @@ function captureElfNeeds(
     });
   });
 
-  let previousCoordinate = "";
+  let previousGroup = -1;
+  let previousKindOrder = -1;
+  let previousDependencyOrdinal = -1;
   const interpreterCounts = new Map<number, number>();
   for (const need of result) {
     const group =
@@ -791,10 +793,16 @@ function captureElfNeeds(
         ? need.consumerIndex
         : consumers.length + need.consumerIndex;
     const kindOrder = need.dependencyKind === "interpreter" ? 0 : 1;
-    const coordinate = `${String(group).padStart(6, "0")}:${kindOrder}:${String(need.dependencyOrdinal).padStart(6, "0")}`;
-    if (coordinate <= previousCoordinate)
+    const followsPrevious =
+      group > previousGroup ||
+      (group === previousGroup &&
+        (kindOrder > previousKindOrder ||
+          (kindOrder === previousKindOrder && need.dependencyOrdinal > previousDependencyOrdinal)));
+    if (!followsPrevious)
       reject("privateRootPlatform.elfNeeds", "must use exact consumer/dependency order");
-    previousCoordinate = coordinate;
+    previousGroup = group;
+    previousKindOrder = kindOrder;
+    previousDependencyOrdinal = need.dependencyOrdinal;
     if (need.consumerKind === "root_consumer" && need.dependencyKind === "interpreter") {
       interpreterCounts.set(
         need.consumerIndex,
@@ -2831,7 +2839,7 @@ export async function decodeNativeGeneratedOpenApiSurface(
     documentRawSha256: reader.digest("generatedSurface.documentRawSha256"),
     documentBytes: reader.bytes("generatedSurface.documentBytes", { min: 1, max: 1_048_576 }),
   };
-  const operationCount = reader.count("generatedSurface.operationCount", 4_096, 124);
+  const operationCount = reader.count("generatedSurface.operationCount", 4_096, 121);
   const operations: GeneratedOpenApiOperationV1[] = [];
   for (let index = 0; index < operationCount; index++) {
     operations.push({
@@ -4774,12 +4782,14 @@ function captureModules(value: unknown, count: number): readonly FrontDoorBuildM
       if (moduleKind === "runtime_builtin" && dependencyCount !== 0) {
         reject(`${field}.dependencyCount`, "runtime builtins must have no dependencies");
       }
+      const dependencySnapshot = snapshotExactArray(
+        row.dependencyIndexes,
+        dependencyCount,
+        `${field}.dependencyIndexes`,
+      );
+      let previousDependencyIndex = -1;
       const dependencyIndexes = Object.freeze(
-        snapshotExactArray(
-          row.dependencyIndexes,
-          dependencyCount,
-          `${field}.dependencyIndexes`,
-        ).map((dependency, dependencyIndex) => {
+        dependencySnapshot.map((dependency, dependencyIndex) => {
           const parsed = parseNonNegativeSafeInteger(
             dependency,
             `${field}.dependencyIndexes[${dependencyIndex}]`,
@@ -4789,16 +4799,10 @@ function captureModules(value: unknown, count: number): readonly FrontDoorBuildM
               `${field}.dependencyIndexes[${dependencyIndex}]`,
               "must be less than moduleIndex",
             );
-          const previous =
-            dependencyIndex > 0
-              ? parseNonNegativeSafeInteger(
-                  (row.dependencyIndexes as unknown[])[dependencyIndex - 1],
-                  `${field}.dependencyIndexes[${dependencyIndex - 1}]`,
-                )
-              : -1;
-          if (parsed <= previous) {
+          if (parsed <= previousDependencyIndex) {
             reject(`${field}.dependencyIndexes`, "must be unique and ascending");
           }
+          previousDependencyIndex = parsed;
           return parsed;
         }),
       );

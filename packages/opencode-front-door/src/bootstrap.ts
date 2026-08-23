@@ -31,16 +31,6 @@ function writeComplete(fd: number, value: Uint8Array): void {
   }
 }
 
-function requireFdAbsent(fd: number): void {
-  try {
-    fstatSync(fd);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "EBADF") return;
-    throw error;
-  }
-  reject(`inherited FD ${fd} must be absent`);
-}
-
 export async function runFrontDoor(): Promise<void> {
   let controlOpen = true;
   let responseOpen = true;
@@ -51,7 +41,6 @@ export async function runFrontDoor(): Promise<void> {
     const control = decodeBootstrapControl(controlBytes);
     const declarations = ROUTE_REGISTRY.declarationsForRole(control.role);
     if (control.mode === "measure") {
-      requireFdAbsent(5);
       writeComplete(4, encodeMeasurementResponse(control.challenge, control.role, declarations));
       closeSync(4);
       responseOpen = false;
