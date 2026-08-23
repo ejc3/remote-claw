@@ -41,7 +41,7 @@ import {
   type FrontDoorBuildToolchainItemV1,
   type FrontDoorCodeClosureV1,
   type GeneratedOpenApiOperationV1,
-  type MAX_FRONT_DOOR_BUILD_CLOSURE_MANIFEST_BYTES,
+  MAX_FRONT_DOOR_BUILD_CLOSURE_MANIFEST_BYTES,
   MAX_NATIVE_GENERATED_OPENAPI_SURFACE_BYTES,
   MAX_NATIVE_LISTENER_BUILD_ROUTE_REGISTRY_BYTES,
   MAX_NATIVE_LISTENER_MEASURED_DISPATCH_TABLE_BYTES,
@@ -81,6 +81,138 @@ function writeDigest(writer: CanonicalWriter, value: A1Digest): void {
 function required<T>(value: T | undefined, field: string): T {
   if (value === undefined) throw new Error(`missing test fixture value: ${field}`);
   return value;
+}
+
+type TestPath = readonly (number | string)[];
+type AsyncParser = (value: unknown) => Promise<unknown>;
+type AsyncEncoder = (value: unknown) => Promise<Uint8Array<ArrayBuffer>>;
+
+function cloneFixture<T>(value: T): T {
+  return structuredClone(value) as T;
+}
+
+function valueAt(root: unknown, path: TestPath): unknown {
+  let value = root;
+  for (const component of path) {
+    if (typeof value !== "object" || value === null) {
+      throw new Error(`test path ${path.join(".")} does not select an object`);
+    }
+    value = (value as Record<number | string, unknown>)[component];
+  }
+  return value;
+}
+
+function recordAt(root: unknown, path: TestPath): Record<string, unknown> {
+  const value = valueAt(root, path);
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error(`test path ${path.join(".")} does not select a record`);
+  }
+  return value as Record<string, unknown>;
+}
+
+function replaceAt(root: unknown, path: TestPath, replacement: unknown): void {
+  if (path.length === 0) throw new Error("cannot replace the fixture root");
+  const parent = valueAt(root, path.slice(0, -1));
+  if (typeof parent !== "object" || parent === null) {
+    throw new Error(`test path ${path.join(".")} has no object parent`);
+  }
+  const key = required(path.at(-1), "path[-1]");
+  (parent as Record<number | string, unknown>)[key] = replacement;
+}
+
+async function expectExactRecordShapes(
+  fixture: unknown,
+  parse: AsyncParser,
+  shapes: readonly Readonly<{ path: TestPath; keys: readonly string[] }>[],
+): Promise<void> {
+  for (const shape of shapes) {
+    for (const key of shape.keys) {
+      const missing = cloneFixture(fixture);
+      delete recordAt(missing, shape.path)[key];
+      await expect(
+        parse(missing),
+        `${shape.path.join(".") || "root"} missing ${key}`,
+      ).rejects.toThrow();
+    }
+    const extra = cloneFixture(fixture);
+    recordAt(extra, shape.path).unexpected = true;
+    await expect(
+      parse(extra),
+      `${shape.path.join(".") || "root"} has an extra field`,
+    ).rejects.toThrow();
+  }
+}
+
+async function expectPathRejections(
+  fixture: unknown,
+  parse: AsyncParser,
+  cases: readonly Readonly<{ path: TestPath; values: readonly unknown[] }>[],
+): Promise<void> {
+  for (const selected of cases) {
+    for (const replacement of selected.values) {
+      const candidate = cloneFixture(fixture);
+      replaceAt(candidate, selected.path, replacement);
+      await expect(
+        parse(candidate),
+        `${selected.path.join(".")} accepted a rejected boundary value`,
+      ).rejects.toThrow();
+    }
+  }
+}
+
+function appended(value: Uint8Array, byte = 0): Uint8Array<ArrayBuffer> {
+  const result = new Uint8Array(value.byteLength + 1);
+  result.set(value);
+  result[value.byteLength] = byte;
+  return result;
+}
+
+function corruptFirstUintLength(value: Uint8Array): Uint8Array<ArrayBuffer> {
+  const result = new Uint8Array(value);
+  const schemaLength = new DataView(result.buffer).getUint32(0, false);
+  const uintLengthOffset = 4 + schemaLength;
+  result[uintLengthOffset + 3] = 7;
+  return result;
+}
+
+function corruptFirstUtf8Byte(value: Uint8Array): Uint8Array<ArrayBuffer> {
+  const result = new Uint8Array(value);
+  result[4] = 0xff;
+  return result;
+}
+
+async function expectStrictWireBoundary(
+  value: unknown,
+  encode: AsyncEncoder,
+  decode: (bytes: Uint8Array) => Promise<unknown>,
+  maximum: number,
+): Promise<Uint8Array<ArrayBuffer>> {
+  const canonical = await encode(value);
+  for (const length of new Set([
+    0,
+    1,
+    3,
+    4,
+    Math.floor(canonical.byteLength / 2),
+    canonical.byteLength - 1,
+  ])) {
+    await expect(
+      decode(canonical.slice(0, length)),
+      `accepted ${length}-byte truncation`,
+    ).rejects.toThrow();
+  }
+  await expect(decode(appended(canonical)), "accepted trailing byte").rejects.toThrow();
+  await expect(
+    decode(corruptFirstUintLength(canonical)),
+    "accepted noncanonical uint",
+  ).rejects.toThrow();
+  await expect(decode(corruptFirstUtf8Byte(canonical)), "accepted fatal UTF-8").rejects.toThrow();
+  await expect(
+    decode(new Uint8Array(maximum + 1)),
+    "accepted oversized artifact",
+  ).rejects.toThrow();
+  await expect(decode(new Proxy(canonical, {})), "accepted proxied bytes").rejects.toThrow();
+  return canonical;
 }
 
 async function platformFixture(
@@ -332,6 +464,54 @@ function surfaceFixtureWithNullOperations(operationCount: number): Record<string
       writer.str("remote-claw/native-generated-openapi-operation-vector/v1");
       writer.uint(operations.length);
       for (const operation of operations) writeDigest(writer, operation.operationDigest);
+    }),
+  };
+}
+
+function singleOperationSurfaceFixture(
+  options: {
+    readonly extraRootJson?: string;
+    readonly openApiVersion?: string;
+    readonly operationId?: string | null;
+    readonly operationJson?: string;
+    readonly path?: string;
+  } = {},
+): Record<string, unknown> {
+  const openApiVersion = options.openApiVersion ?? "3.1.0";
+  const path = options.path ?? "/a";
+  const operationId = options.operationId ?? null;
+  const operationJson =
+    options.operationJson ??
+    (operationId === null ? "{}" : `{"operationId":${JSON.stringify(operationId)}}`);
+  const prefix = `{"openapi":${JSON.stringify(openApiVersion)},"paths":{${JSON.stringify(path)}:{"get":`;
+  const document = `${prefix}${operationJson}}}${options.extraRootJson ?? ""}}`;
+  const documentBytes = new TextEncoder().encode(document);
+  const rawOperationByteOffset = new TextEncoder().encode(prefix).byteLength;
+  const rawOperationByteLength = new TextEncoder().encode(operationJson).byteLength;
+  const preimage = {
+    operationIndex: 0,
+    nativeMethod: "GET" as const,
+    canonicalPathTemplate: path,
+    operationId,
+    rawOperationByteOffset,
+    rawOperationByteLength,
+    rawOperationSha256: sha(
+      documentBytes.slice(rawOperationByteOffset, rawOperationByteOffset + rawOperationByteLength),
+    ),
+  };
+  const operation = { ...preimage, operationDigest: jsonOperationDigest(preimage) };
+  return {
+    ...surfaceFixture().value,
+    openApiVersion,
+    documentByteLength: documentBytes.byteLength,
+    documentRawSha256: sha(documentBytes),
+    documentBytes,
+    operationCount: 1,
+    operations: [operation],
+    operationVectorDigest: canonicalDigest((writer) => {
+      writer.str("remote-claw/native-generated-openapi-operation-vector/v1");
+      writer.uint(1);
+      writeDigest(writer, operation.operationDigest);
     }),
   };
 }
@@ -696,6 +876,35 @@ function registryFixture(): NativeListenerBuildRouteRegistryV1 {
       writer.str("remote-claw/native-listener-build-route-vector/v1");
       writer.uint(entries.length);
       for (const entry of entries) writeDigest(writer, entry.buildRouteEntryDigest);
+    }),
+  };
+}
+
+function registryFixtureWithClosedDisposition(): NativeListenerBuildRouteRegistryV1 {
+  const fixture = registryFixture();
+  const surfaceDispositions = [
+    ...fixture.surfaceDispositions,
+    {
+      operationIndex: fixture.surfaceDispositions.length,
+      operationDigest: fixedDigest(249),
+      disposition: "not_front_door_exposed" as const,
+      reason: "not_selected_e1c_surface" as const,
+    },
+  ];
+  return {
+    ...fixture,
+    dispositionCount: surfaceDispositions.length,
+    surfaceDispositions,
+    dispositionVectorDigest: canonicalDigest((writer) => {
+      writer.str("remote-claw/native-listener-surface-disposition-vector/v1");
+      writer.uint(surfaceDispositions.length);
+      for (const disposition of surfaceDispositions) {
+        writer.uint(disposition.operationIndex);
+        writeDigest(writer, disposition.operationDigest);
+        writer.str(disposition.disposition);
+        if (disposition.disposition === "exposed") writer.uint(disposition.entryIndex);
+        else writer.str(disposition.reason);
+      }
     }),
   };
 }
@@ -1105,6 +1314,205 @@ async function buildManifestFixture(
   };
 }
 
+const BUILD_MANIFEST_TEST_KEYS = [
+  "schemaId",
+  "schemaVersion",
+  "descriptor",
+  "engineVersion",
+  "targetOperatingSystem",
+  "targetArchitecture",
+  "frontDoorBuildTargetId",
+  "frontDoorExecutableFormat",
+  "nodeRuntimeVersion",
+  "pnpmVersion",
+  "esbuildVersion",
+  "toolchainItemCount",
+  "toolchainItems",
+  "toolchainVectorDigest",
+  "privateRootReleasePlatformManifestByteLength",
+  "privateRootReleasePlatformManifestRawSha256",
+  "privateRootReleasePlatformManifestBytes",
+  "privateRootCiPlatformManifestByteLength",
+  "privateRootCiPlatformManifestRawSha256",
+  "privateRootCiPlatformManifestBytes",
+  "moduleCount",
+  "modules",
+  "moduleVectorDigest",
+  "entryModuleIndex",
+  "closureCount",
+  "closures",
+  "closureVectorDigest",
+  "generatedSurfaceArtifactDigest",
+  "buildRouteRegistryArtifactDigest",
+  "normalizedMetafileByteLength",
+  "normalizedMetafileRawSha256",
+  "normalizedMetafileBytes",
+  "frontDoorExecutableByteLength",
+  "frontDoorExecutableRawSha256",
+  "frontDoorExecutableManifestArtifactDigest",
+  "buildInputRootDigest",
+] as const;
+const TOOLCHAIN_ITEM_TEST_KEYS = [
+  "itemIndex",
+  "role",
+  "version",
+  "platform",
+  "contentKind",
+  "contentByteLength",
+  "contentSha256",
+  "selectedExecutableEntryCount",
+  "selectedExecutableEntries",
+  "itemDigest",
+] as const;
+const TOOLCHAIN_EXECUTABLE_TEST_KEYS = [
+  "relativePosixPath",
+  "normalizedMode",
+  "fileByteLength",
+  "rawFileSha256",
+] as const;
+const MODULE_TEST_KEYS = [
+  "moduleIndex",
+  "moduleKind",
+  "moduleId",
+  "mediaType",
+  "contentByteLength",
+  "contentBytes",
+  "dependencyCount",
+  "dependencyIndexes",
+  "moduleDigest",
+] as const;
+const CLOSURE_TEST_KEYS = [
+  "closureIndex",
+  "closureKind",
+  "rootModuleIndex",
+  "exportSymbol",
+  "reachableModuleCount",
+  "reachableModuleIndexes",
+  "closureDigest",
+] as const;
+const GENERATED_SURFACE_TEST_KEYS = [
+  "schemaId",
+  "schemaVersion",
+  "descriptor",
+  "engineVersion",
+  "targetOperatingSystem",
+  "targetArchitecture",
+  "privateRootPlatformManifestByteLength",
+  "privateRootPlatformManifestDigest",
+  "nativeExecutableManifestArtifactDigest",
+  "nativeExecutableRawSha256",
+  "captureSchemaId",
+  "captureRoute",
+  "mediaType",
+  "openApiVersion",
+  "documentByteLength",
+  "documentRawSha256",
+  "documentBytes",
+  "operationCount",
+  "operations",
+  "operationVectorDigest",
+] as const;
+const GENERATED_OPERATION_TEST_KEYS = [
+  "operationIndex",
+  "nativeMethod",
+  "canonicalPathTemplate",
+  "operationId",
+  "rawOperationByteOffset",
+  "rawOperationByteLength",
+  "rawOperationSha256",
+  "operationDigest",
+] as const;
+const REGISTRY_TEST_KEYS = [
+  "schemaId",
+  "schemaVersion",
+  "descriptor",
+  "engineVersion",
+  "targetOperatingSystem",
+  "targetArchitecture",
+  "frontDoorBuildTargetId",
+  "surfaceSchemaKind",
+  "generatedSurfaceArtifactDigest",
+  "routeResolutionSchemaId",
+  "dispositionCount",
+  "surfaceDispositions",
+  "dispositionVectorDigest",
+  "entryCount",
+  "entries",
+  "orderedBuildRouteEntryVectorDigest",
+] as const;
+const BUILD_ROUTE_ENTRY_TEST_KEYS = [
+  "entryIndex",
+  "frontDoorKind",
+  "source",
+  "transport",
+  "nativeMethod",
+  "canonicalPathTemplate",
+  "routeParserSchemaId",
+  "pathNormalizationSchemaId",
+  "queryParserSchemaId",
+  "headerParserSchemaId",
+  "bodyParserSchemaId",
+  "surfaceBinding",
+  "listenerSymbolId",
+  "listenerClosureDigest",
+  "authorizationSymbolId",
+  "authorizationClosureDigest",
+  "targetSymbolId",
+  "targetHandlerClosureDigest",
+  "registrationOrder",
+  "matchPriority",
+  "fallbackOnly",
+  "buildRouteEntryDigest",
+] as const;
+const MEASURED_DISPATCH_TEST_KEYS = [
+  "schemaId",
+  "schemaVersion",
+  "descriptor",
+  "engineVersion",
+  "targetOperatingSystem",
+  "targetArchitecture",
+  "frontDoorBuildTargetId",
+  "measurementProtocolSchemaId",
+  "routeResolutionSchemaId",
+  "frontDoorExecutableManifestArtifactDigest",
+  "frontDoorExecutableRawSha256",
+  "frontDoorBuildManifestArtifactDigest",
+  "generatedSurfaceArtifactDigest",
+  "buildRouteRegistryArtifactDigest",
+  "buildInputRootDigest",
+  "entryCount",
+  "entries",
+  "orderedEntryVectorDigest",
+  "measuredDispatchTableDigest",
+] as const;
+const MEASURED_ENTRY_TEST_KEYS = [
+  "manifestPosition",
+  "buildRouteEntryDigest",
+  "entryIndex",
+  "frontDoorKind",
+  "source",
+  "transport",
+  "nativeMethod",
+  "canonicalPathTemplate",
+  "routeParserSchemaId",
+  "pathNormalizationSchemaId",
+  "queryParserSchemaId",
+  "headerParserSchemaId",
+  "bodyParserSchemaId",
+  "surfaceBinding",
+  "listenerSymbolId",
+  "authorizationSymbolId",
+  "targetSymbolId",
+  "registrationOrder",
+  "matchPriority",
+  "fallbackOnly",
+  "frontDoorListenerIdentityDigest",
+  "authorizationHandlerIdentityDigest",
+  "handlerIdentityDigest",
+  "manifestEntryDigest",
+] as const;
+const DESCRIPTOR_TEST_KEYS = ["product", "access"] as const;
+
 describe("A1.8a1-E1b3a listener evidence codecs", () => {
   it("locks all four E1a schema and bound closures", () => {
     expectTypeOf(
@@ -1458,5 +1866,442 @@ describe("A1.8a1-E1b3a listener evidence codecs", () => {
     await expect(parseNativeListenerMeasuredDispatchTable(identityDrift)).rejects.toThrow(
       /manifestEntryDigest/,
     );
+  });
+
+  it("rejects every missing field and extra field in every B/S/R/D record arm", async () => {
+    const build = await buildManifestFixture();
+    await expectExactRecordShapes(build, parseFrontDoorBuildClosureManifest, [
+      { path: [], keys: BUILD_MANIFEST_TEST_KEYS },
+      { path: ["descriptor"], keys: DESCRIPTOR_TEST_KEYS },
+      { path: ["toolchainItems", 0], keys: TOOLCHAIN_ITEM_TEST_KEYS },
+      { path: ["toolchainItems", 4], keys: TOOLCHAIN_ITEM_TEST_KEYS },
+      {
+        path: ["toolchainItems", 4, "selectedExecutableEntries", 0],
+        keys: TOOLCHAIN_EXECUTABLE_TEST_KEYS,
+      },
+      { path: ["modules", 3], keys: MODULE_TEST_KEYS },
+      { path: ["closures", 0], keys: CLOSURE_TEST_KEYS },
+    ]);
+
+    const surface = surfaceFixture().value;
+    await expectExactRecordShapes(surface, parseNativeGeneratedOpenApiSurface, [
+      { path: [], keys: GENERATED_SURFACE_TEST_KEYS },
+      { path: ["descriptor"], keys: DESCRIPTOR_TEST_KEYS },
+      { path: ["operations", 0], keys: GENERATED_OPERATION_TEST_KEYS },
+      { path: ["operations", 1], keys: GENERATED_OPERATION_TEST_KEYS },
+    ]);
+
+    const registry = registryFixtureWithClosedDisposition();
+    await expectExactRecordShapes(registry, parseNativeListenerBuildRouteRegistry, [
+      { path: [], keys: REGISTRY_TEST_KEYS },
+      { path: ["descriptor"], keys: DESCRIPTOR_TEST_KEYS },
+      {
+        path: ["surfaceDispositions", 0],
+        keys: ["operationIndex", "operationDigest", "disposition", "entryIndex"],
+      },
+      {
+        path: ["surfaceDispositions", 6],
+        keys: ["operationIndex", "operationDigest", "disposition", "reason"],
+      },
+      { path: ["entries", 0], keys: BUILD_ROUTE_ENTRY_TEST_KEYS },
+      { path: ["entries", 0, "surfaceBinding"], keys: ["kind", "wrapperKind"] },
+      { path: ["entries", 2], keys: BUILD_ROUTE_ENTRY_TEST_KEYS },
+      {
+        path: ["entries", 2, "surfaceBinding"],
+        keys: ["kind", "operationIndex", "operationDigest"],
+      },
+    ]);
+
+    const measured = dispatchFixture(registryFixture());
+    await expectExactRecordShapes(measured, parseNativeListenerMeasuredDispatchTable, [
+      { path: [], keys: MEASURED_DISPATCH_TEST_KEYS },
+      { path: ["descriptor"], keys: DESCRIPTOR_TEST_KEYS },
+      { path: ["entries", 0], keys: MEASURED_ENTRY_TEST_KEYS },
+      { path: ["entries", 0, "surfaceBinding"], keys: ["kind", "wrapperKind"] },
+      { path: ["entries", 2], keys: MEASURED_ENTRY_TEST_KEYS },
+      { path: ["entries", 2, "surfaceBinding"], keys: ["kind"] },
+    ]);
+  });
+
+  it("enforces every numeric and count boundary in the synthetic B fixture", async () => {
+    const build = await buildManifestFixture();
+    const unsafeNumbers = [-1, -0, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 53, "1"];
+    await expectPathRejections(build, parseFrontDoorBuildClosureManifest, [
+      { path: ["schemaVersion"], values: unsafeNumbers },
+      { path: ["toolchainItemCount"], values: [0, 12, 14] },
+      { path: ["toolchainItems", 0, "itemIndex"], values: unsafeNumbers },
+      { path: ["toolchainItems", 0, "contentByteLength"], values: [0, 268_435_457] },
+      { path: ["toolchainItems", 2, "contentByteLength"], values: [0, 536_870_913] },
+      { path: ["toolchainItems", 6, "contentByteLength"], values: [0, 4_194_305] },
+      { path: ["toolchainItems", 7, "contentByteLength"], values: [0, 1_048_577] },
+      { path: ["toolchainItems", 11, "contentByteLength"], values: [0, 262_145] },
+      { path: ["toolchainItems", 4, "selectedExecutableEntryCount"], values: [0, 2] },
+      {
+        path: ["toolchainItems", 4, "selectedExecutableEntries", 0, "normalizedMode"],
+        values: [292, 364, 366],
+      },
+      {
+        path: ["toolchainItems", 4, "selectedExecutableEntries", 0, "fileByteLength"],
+        values: [0, 268_435_457],
+      },
+      { path: ["privateRootReleasePlatformManifestByteLength"], values: [0, 262_145] },
+      { path: ["privateRootCiPlatformManifestByteLength"], values: [0, 262_145] },
+      { path: ["moduleCount"], values: [0, 4_097] },
+      { path: ["modules", 0, "moduleIndex"], values: unsafeNumbers },
+      { path: ["modules", 0, "contentByteLength"], values: [-1, 0, 1_048_577] },
+      { path: ["modules", 3, "dependencyCount"], values: [-1, 0, 257] },
+      { path: ["modules", 3, "dependencyIndexes", 0], values: unsafeNumbers },
+      { path: ["entryModuleIndex"], values: unsafeNumbers },
+      { path: ["closureCount"], values: [0, 12_289] },
+      { path: ["closures", 0, "closureIndex"], values: unsafeNumbers },
+      { path: ["closures", 0, "rootModuleIndex"], values: unsafeNumbers },
+      { path: ["closures", 0, "reachableModuleCount"], values: [0, 4_097] },
+      { path: ["closures", 0, "reachableModuleIndexes", 0], values: unsafeNumbers },
+      { path: ["normalizedMetafileByteLength"], values: [0, 1_048_577] },
+      { path: ["frontDoorExecutableByteLength"], values: [0, 8_388_609] },
+    ]);
+  });
+
+  it("enforces every numeric and count boundary in synthetic S/R/D fixtures", async () => {
+    const unsafeNumbers = [-1, -0, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 53, "1"];
+    const surface = surfaceFixture().value;
+    await expectPathRejections(surface, parseNativeGeneratedOpenApiSurface, [
+      { path: ["schemaVersion"], values: unsafeNumbers },
+      { path: ["privateRootPlatformManifestByteLength"], values: [0, 262_145] },
+      { path: ["documentByteLength"], values: [0, 1_048_577] },
+      { path: ["operationCount"], values: [0, 4_097] },
+      { path: ["operations", 0, "operationIndex"], values: unsafeNumbers },
+      { path: ["operations", 0, "rawOperationByteOffset"], values: unsafeNumbers },
+      { path: ["operations", 0, "rawOperationByteLength"], values: [0, ...unsafeNumbers] },
+    ]);
+
+    const registry = registryFixture();
+    await expectPathRejections(registry, parseNativeListenerBuildRouteRegistry, [
+      { path: ["schemaVersion"], values: unsafeNumbers },
+      { path: ["dispositionCount"], values: [0, 4_097] },
+      { path: ["surfaceDispositions", 0, "operationIndex"], values: unsafeNumbers },
+      { path: ["surfaceDispositions", 0, "entryIndex"], values: unsafeNumbers },
+      { path: ["entryCount"], values: [0, 13, 15] },
+      { path: ["entries", 0, "entryIndex"], values: unsafeNumbers },
+      { path: ["entries", 0, "registrationOrder"], values: unsafeNumbers },
+      { path: ["entries", 0, "matchPriority"], values: unsafeNumbers },
+      { path: ["entries", 2, "surfaceBinding", "operationIndex"], values: unsafeNumbers },
+    ]);
+
+    const measured = dispatchFixture(registry);
+    await expectPathRejections(measured, parseNativeListenerMeasuredDispatchTable, [
+      { path: ["schemaVersion"], values: unsafeNumbers },
+      { path: ["entryCount"], values: [0, 13, 15] },
+      { path: ["entries", 0, "manifestPosition"], values: unsafeNumbers },
+      { path: ["entries", 0, "entryIndex"], values: unsafeNumbers },
+      { path: ["entries", 0, "registrationOrder"], values: unsafeNumbers },
+      { path: ["entries", 0, "matchPriority"], values: unsafeNumbers },
+    ]);
+  });
+
+  it("enforces string, enum, Unicode-scalar, digest, and boolean boundaries", async () => {
+    const malformedDigests = ["", "a".repeat(42), `${fixedDigest(1)}=`, "!".repeat(43)];
+    const invalidStrings = ["", "\u0000", "\ud800"];
+    const build = await buildManifestFixture();
+    await expectPathRejections(build, parseFrontDoorBuildClosureManifest, [
+      { path: ["engineVersion"], values: invalidStrings },
+      { path: ["descriptor", "product"], values: invalidStrings },
+      { path: ["toolchainItems", 0, "role"], values: invalidStrings },
+      {
+        path: ["toolchainItems", 4, "selectedExecutableEntries", 0, "relativePosixPath"],
+        values: ["", "/bin/esbuild", "bin//esbuild", "bin/../esbuild"],
+      },
+      { path: ["toolchainItems", 0, "contentSha256"], values: malformedDigests },
+      { path: ["toolchainItems", 0, "itemDigest"], values: malformedDigests },
+      {
+        path: ["toolchainItems", 4, "selectedExecutableEntries", 0, "rawFileSha256"],
+        values: malformedDigests,
+      },
+      { path: ["modules", 0, "moduleKind"], values: invalidStrings },
+      {
+        path: ["modules", 0, "moduleId"],
+        values: ["", "/src/a.ts", "src//a.ts", "src/../a.ts", `src/${"a".repeat(509)}`],
+      },
+      { path: ["modules", 0, "mediaType"], values: invalidStrings },
+      { path: ["modules", 0, "moduleDigest"], values: malformedDigests },
+      { path: ["closures", 0, "closureKind"], values: invalidStrings },
+      { path: ["closures", 0, "exportSymbol"], values: ["", "\ud800", "a".repeat(257)] },
+      { path: ["closures", 0, "closureDigest"], values: malformedDigests },
+      { path: ["toolchainVectorDigest"], values: malformedDigests },
+      { path: ["moduleVectorDigest"], values: malformedDigests },
+      { path: ["closureVectorDigest"], values: malformedDigests },
+      { path: ["normalizedMetafileRawSha256"], values: malformedDigests },
+      { path: ["buildInputRootDigest"], values: malformedDigests },
+    ]);
+
+    const surface = surfaceFixture().value;
+    await expectPathRejections(surface, parseNativeGeneratedOpenApiSurface, [
+      { path: ["openApiVersion"], values: ["", "\ud800", "a".repeat(257)] },
+      { path: ["documentRawSha256"], values: malformedDigests },
+      { path: ["privateRootPlatformManifestDigest"], values: malformedDigests },
+      { path: ["operations", 0, "nativeMethod"], values: ["get", "CONNECT", ""] },
+      {
+        path: ["operations", 0, "canonicalPathTemplate"],
+        values: ["", "\ud800", "a".repeat(4_096)],
+      },
+      { path: ["operations", 0, "operationId"], values: [42, "\ud800", "a".repeat(262_145)] },
+      { path: ["operations", 0, "rawOperationSha256"], values: malformedDigests },
+      { path: ["operations", 0, "operationDigest"], values: malformedDigests },
+      { path: ["operationVectorDigest"], values: malformedDigests },
+    ]);
+
+    const registry = registryFixture();
+    await expectPathRejections(registry, parseNativeListenerBuildRouteRegistry, [
+      { path: ["generatedSurfaceArtifactDigest"], values: malformedDigests },
+      { path: ["surfaceDispositions", 0, "operationDigest"], values: malformedDigests },
+      { path: ["surfaceDispositions", 0, "disposition"], values: invalidStrings },
+      { path: ["entries", 0, "frontDoorKind"], values: invalidStrings },
+      { path: ["entries", 0, "nativeMethod"], values: ["", "\ud800", "a".repeat(33)] },
+      { path: ["entries", 0, "canonicalPathTemplate"], values: ["", "\ud800", "a".repeat(4_096)] },
+      { path: ["entries", 0, "routeParserSchemaId"], values: ["", "\ud800", "a".repeat(1_025)] },
+      { path: ["entries", 0, "listenerSymbolId"], values: ["", "\ud800", "a".repeat(513)] },
+      { path: ["entries", 0, "listenerClosureDigest"], values: malformedDigests },
+      { path: ["entries", 0, "surfaceBinding", "wrapperKind"], values: invalidStrings },
+      { path: ["entries", 0, "fallbackOnly"], values: [0, "true", null] },
+      { path: ["entries", 0, "buildRouteEntryDigest"], values: malformedDigests },
+      { path: ["dispositionVectorDigest"], values: malformedDigests },
+      { path: ["orderedBuildRouteEntryVectorDigest"], values: malformedDigests },
+    ]);
+
+    const measured = dispatchFixture(registry);
+    await expectPathRejections(measured, parseNativeListenerMeasuredDispatchTable, [
+      { path: ["frontDoorExecutableManifestArtifactDigest"], values: malformedDigests },
+      { path: ["entries", 0, "buildRouteEntryDigest"], values: malformedDigests },
+      { path: ["entries", 0, "routeParserSchemaId"], values: ["", "\ud800", "a".repeat(1_025)] },
+      { path: ["entries", 0, "listenerSymbolId"], values: ["", "\ud800", "a".repeat(513)] },
+      { path: ["entries", 0, "fallbackOnly"], values: [0, "true", null] },
+      { path: ["entries", 0, "frontDoorListenerIdentityDigest"], values: malformedDigests },
+      { path: ["entries", 0, "manifestEntryDigest"], values: malformedDigests },
+      { path: ["orderedEntryVectorDigest"], values: malformedDigests },
+      { path: ["measuredDispatchTableDigest"], values: malformedDigests },
+    ]);
+  });
+
+  it("enforces nested byte bounds and genuine Uint8Array snapshots", async () => {
+    const build = await buildManifestFixture();
+    const detachedModuleBytes = new Uint8Array([1]);
+    structuredClone(detachedModuleBytes.buffer, { transfer: [detachedModuleBytes.buffer] });
+    await expectPathRejections(build, parseFrontDoorBuildClosureManifest, [
+      {
+        path: ["privateRootReleasePlatformManifestBytes"],
+        values: [
+          new Uint8Array(),
+          new Uint8Array(262_145),
+          {},
+          new Proxy(build.privateRootReleasePlatformManifestBytes, {}),
+        ],
+      },
+      {
+        path: ["privateRootCiPlatformManifestBytes"],
+        values: [new Uint8Array(), new Uint8Array(262_145), {}],
+      },
+      {
+        path: ["modules", 0, "contentBytes"],
+        values: [new Uint8Array(), new Uint8Array(1_048_577), {}, detachedModuleBytes],
+      },
+      {
+        path: ["normalizedMetafileBytes"],
+        values: [new Uint8Array(), new Uint8Array(1_048_577), {}],
+      },
+    ]);
+
+    const surface = surfaceFixture().value;
+    const detachedDocument = new Uint8Array([1]);
+    structuredClone(detachedDocument.buffer, { transfer: [detachedDocument.buffer] });
+    await expectPathRejections(surface, parseNativeGeneratedOpenApiSurface, [
+      {
+        path: ["documentBytes"],
+        values: [
+          new Uint8Array(),
+          new Uint8Array(1_048_577),
+          {},
+          new Proxy(surface.documentBytes as Uint8Array, {}),
+          detachedDocument,
+        ],
+      },
+    ]);
+  });
+
+  it("rejects truncation, trailing bytes, oversized bytes, and noncanonical wire forms", async () => {
+    await expectStrictWireBoundary(
+      await buildManifestFixture(),
+      encodeFrontDoorBuildClosureManifest,
+      decodeFrontDoorBuildClosureManifest,
+      MAX_FRONT_DOOR_BUILD_CLOSURE_MANIFEST_BYTES,
+    );
+    await expectStrictWireBoundary(
+      surfaceFixture().value,
+      encodeNativeGeneratedOpenApiSurface,
+      decodeNativeGeneratedOpenApiSurface,
+      MAX_NATIVE_GENERATED_OPENAPI_SURFACE_BYTES,
+    );
+    await expectStrictWireBoundary(
+      registryFixture(),
+      encodeNativeListenerBuildRouteRegistry,
+      decodeNativeListenerBuildRouteRegistry,
+      MAX_NATIVE_LISTENER_BUILD_ROUTE_REGISTRY_BYTES,
+    );
+    await expectStrictWireBoundary(
+      dispatchFixture(registryFixture()),
+      encodeNativeListenerMeasuredDispatchTable,
+      decodeNativeListenerMeasuredDispatchTable,
+      MAX_NATIVE_LISTENER_MEASURED_DISPATCH_TABLE_BYTES,
+    );
+  });
+
+  it("enforces raw JSON depth, value, operation-count, key, and decoded-string limits", async () => {
+    const depth64 = singleOperationSurfaceFixture({
+      extraRootJson: `,"x":${"[".repeat(62)}null${"]".repeat(62)}`,
+    });
+    await expect(parseNativeGeneratedOpenApiSurface(depth64)).resolves.toMatchObject({
+      operationCount: 1,
+    });
+    await expect(
+      parseNativeGeneratedOpenApiSurface(
+        singleOperationSurfaceFixture({
+          extraRootJson: `,"x":${"[".repeat(63)}null${"]".repeat(63)}`,
+        }),
+      ),
+    ).rejects.toThrow(/nesting depth/);
+
+    const maximumValues = `[${new Array(131_066).fill("null").join(",")}]`;
+    await expect(
+      parseNativeGeneratedOpenApiSurface(
+        singleOperationSurfaceFixture({ extraRootJson: `,"x":${maximumValues}` }),
+      ),
+    ).resolves.toMatchObject({ operationCount: 1 });
+    await expect(
+      parseNativeGeneratedOpenApiSurface(
+        singleOperationSurfaceFixture({
+          extraRootJson: `,"x":[${maximumValues.slice(1, -1)},null]`,
+        }),
+      ),
+    ).rejects.toThrow(/131072 JSON values/);
+
+    await expect(
+      parseNativeGeneratedOpenApiSurface(
+        singleOperationSurfaceFixture({ extraRootJson: `,"${"k".repeat(1_024)}":null` }),
+      ),
+    ).resolves.toMatchObject({ operationCount: 1 });
+    await expect(
+      parseNativeGeneratedOpenApiSurface(
+        singleOperationSurfaceFixture({ extraRootJson: `,"${"k".repeat(1_025)}":null` }),
+      ),
+    ).rejects.toThrow(/1024 UTF-8 bytes/);
+
+    await expect(
+      parseNativeGeneratedOpenApiSurface(
+        singleOperationSurfaceFixture({ operationId: "v".repeat(262_144) }),
+      ),
+    ).resolves.toMatchObject({ operationCount: 1 });
+    await expect(
+      parseNativeGeneratedOpenApiSurface(
+        singleOperationSurfaceFixture({ operationId: "v".repeat(262_145) }),
+      ),
+    ).rejects.toThrow(/262144 UTF-8 bytes/);
+    await expect(
+      parseNativeGeneratedOpenApiSurface(surfaceFixtureWithNullOperations(4_097)),
+    ).rejects.toThrow(/at most 4096/);
+  });
+
+  it("does not invoke hostile record getters, array gets, or typed-array species", async () => {
+    let getterCalls = 0;
+    const surface = cloneFixture(surfaceFixture().value);
+    Object.defineProperty(surface, "schemaId", {
+      configurable: true,
+      enumerable: true,
+      get() {
+        getterCalls++;
+        return NATIVE_GENERATED_OPENAPI_SURFACE_SCHEMA_ID;
+      },
+    });
+    await expect(parseNativeGeneratedOpenApiSurface(surface)).rejects.toThrow(/data properties/);
+    expect(getterCalls).toBe(0);
+
+    const build = await buildManifestFixture();
+    const hostileBuild = cloneFixture(build) as unknown as {
+      closures: Array<{ reachableModuleCount: number; reachableModuleIndexes: readonly number[] }>;
+    };
+    const firstClosure = required(hostileBuild.closures[0], "closures[0]");
+    firstClosure.reachableModuleCount = 2;
+    let indexGets = 0;
+    firstClosure.reachableModuleIndexes = new Proxy([0, 1], {
+      get(target, property, receiver) {
+        if (property === "0" || property === "1") indexGets++;
+        return Reflect.get(target, property, receiver) as unknown;
+      },
+    });
+    await expect(parseFrontDoorBuildClosureManifest(hostileBuild)).rejects.toThrow();
+    expect(indexGets).toBe(0);
+
+    let speciesCalls = 0;
+    class HostileBytes extends Uint8Array {
+      static get [Symbol.species](): Uint8ArrayConstructor {
+        speciesCalls++;
+        throw new Error("hostile species executed");
+      }
+    }
+    const speciesSurface = cloneFixture(surfaceFixture().value);
+    const sourceDocument = speciesSurface.documentBytes as Uint8Array;
+    const hostileDocument = new HostileBytes(sourceDocument.byteLength);
+    hostileDocument.set(sourceDocument);
+    speciesSurface.documentBytes = hostileDocument;
+    await expect(parseNativeGeneratedOpenApiSurface(speciesSurface)).resolves.toMatchObject({
+      operationCount: 2,
+    });
+    expect(speciesCalls).toBe(0);
+  });
+
+  it("agrees on canonical parse, encode, decode, and stable digest vectors for B/S/R/D", async () => {
+    const fixtures = [
+      {
+        name: "B",
+        value: await buildManifestFixture(),
+        parse: parseFrontDoorBuildClosureManifest,
+        encode: encodeFrontDoorBuildClosureManifest,
+        decode: decodeFrontDoorBuildClosureManifest,
+      },
+      {
+        name: "S",
+        value: surfaceFixture().value,
+        parse: parseNativeGeneratedOpenApiSurface,
+        encode: encodeNativeGeneratedOpenApiSurface,
+        decode: decodeNativeGeneratedOpenApiSurface,
+      },
+      {
+        name: "R",
+        value: registryFixture(),
+        parse: parseNativeListenerBuildRouteRegistry,
+        encode: encodeNativeListenerBuildRouteRegistry,
+        decode: decodeNativeListenerBuildRouteRegistry,
+      },
+      {
+        name: "D",
+        value: dispatchFixture(registryFixture()),
+        parse: parseNativeListenerMeasuredDispatchTable,
+        encode: encodeNativeListenerMeasuredDispatchTable,
+        decode: decodeNativeListenerMeasuredDispatchTable,
+      },
+    ] as const;
+    const vectors: Record<string, readonly [number, A1Digest]> = {};
+    for (const fixture of fixtures) {
+      const parsed = await fixture.parse(fixture.value);
+      const bytes = await fixture.encode(fixture.value);
+      const decoded = await fixture.decode(bytes);
+      expect(decoded, `${fixture.name} decode disagrees with parse`).toEqual(parsed);
+      expect(await fixture.encode(decoded), `${fixture.name} re-encode drifted`).toEqual(bytes);
+      vectors[fixture.name] = [bytes.byteLength, sha(bytes)];
+    }
+    expect(vectors).toEqual({
+      B: [7_877, "NpuqzLJ-oUuJZ4aMZM71sax6dboudqqY_JeTqrtzMM4"],
+      S: [771, "bbs8m-r6AXL8jr84ZzUIBeLITUqAl5mpU-W9eAm_Yjg"],
+      R: [9_465, "UHOxE06VcpSXXqBhbN2oIgsXxVHLdTbm5jdeSWiAiFw"],
+      D: [10_387, "mAkl7_AyYpRnrLa5bUcS20JfWq-u25wI6XY4TIu7MVs"],
+    });
   });
 });
