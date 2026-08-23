@@ -144,15 +144,22 @@ export const NATIVE_BINDING_AUTHORITY_ARTIFACT_SPECS = Object.freeze({
   "listener.front_door_build_manifest": spec(
     "remote-claw/front-door-build-closure-manifest/v1",
     "runtime",
+    8_388_608,
   ),
-  "listener.generated_surface": spec("remote-claw/native-generated-openapi-surface/v1", "runtime"),
+  "listener.generated_surface": spec(
+    "remote-claw/native-generated-openapi-surface/v1",
+    "runtime",
+    2_097_152,
+  ),
   "listener.build_route_registry": spec(
     "remote-claw/native-listener-build-route-registry/v1",
     "runtime",
+    4_194_304,
   ),
   "listener.measured_dispatch_table": spec(
     "remote-claw/native-listener-measured-dispatch-table/v1",
     "runtime",
+    4_194_304,
   ),
   "isolation.raw_listener_socket": spec(
     "remote-claw/linux-raw-listener-socket-identity/v1",

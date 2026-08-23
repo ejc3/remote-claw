@@ -237,6 +237,34 @@ describe("A1.8a1-E1a native binding evidence parents", () => {
       readonly maxByteLength: 65536;
       readonly scopeKind: "runtime";
     }>();
+    expectTypeOf(
+      NATIVE_BINDING_AUTHORITY_ARTIFACT_SPECS["listener.front_door_build_manifest"],
+    ).toEqualTypeOf<{
+      readonly artifactSchemaId: "remote-claw/front-door-build-closure-manifest/v1";
+      readonly maxByteLength: 8388608;
+      readonly scopeKind: "runtime";
+    }>();
+    expectTypeOf(
+      NATIVE_BINDING_AUTHORITY_ARTIFACT_SPECS["listener.generated_surface"],
+    ).toEqualTypeOf<{
+      readonly artifactSchemaId: "remote-claw/native-generated-openapi-surface/v1";
+      readonly maxByteLength: 2097152;
+      readonly scopeKind: "runtime";
+    }>();
+    expectTypeOf(
+      NATIVE_BINDING_AUTHORITY_ARTIFACT_SPECS["listener.build_route_registry"],
+    ).toEqualTypeOf<{
+      readonly artifactSchemaId: "remote-claw/native-listener-build-route-registry/v1";
+      readonly maxByteLength: 4194304;
+      readonly scopeKind: "runtime";
+    }>();
+    expectTypeOf(
+      NATIVE_BINDING_AUTHORITY_ARTIFACT_SPECS["listener.measured_dispatch_table"],
+    ).toEqualTypeOf<{
+      readonly artifactSchemaId: "remote-claw/native-listener-measured-dispatch-table/v1";
+      readonly maxByteLength: 4194304;
+      readonly scopeKind: "runtime";
+    }>();
     expect(Object.keys(NATIVE_BINDING_AUTHORITY_ARTIFACT_SPECS)).toEqual([
       "parent.workspace_input",
       "parent.listener_input",
