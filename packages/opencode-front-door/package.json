@@ -1,0 +1,20 @@
+{
+  "name": "@remote-claw/opencode-front-door",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test:e1b3a": "vitest run",
+    "test:run": "vitest run",
+    "check": "biome check .",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.4.16",
+    "@types/node": "25.9.2",
+    "esbuild": "0.28.0",
+    "pnpm": "10.29.1",
+    "typescript": "6.0.3",
+    "vitest": "4.1.8"
+  }
+}
