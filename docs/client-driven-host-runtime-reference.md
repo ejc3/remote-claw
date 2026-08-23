@@ -5885,10 +5885,27 @@ without an implicit length prefix. `targetRole` is derived, never selected:
 `package_measure | measure | serve -> front_door_bundle`. Program, Node, target and data map only to
 `/runtime/program.mjs`, `/runtime/node`, `/runtime/target`, and `/io/data`. Their modes are fixed
 `0444,0555,0555,0444`; request is `/io/request` mode `0400`; gate/runtime files come only from the
-selected platform manifest. The file-vector digest uses domain
-`remote-claw/e1b3-private-root-invocation-file-vector/v1` and commits the fixed path, role, mode,
-length, and raw hash, in bytewise path order, for exactly the immutable Node, program, target, data,
-gate, interpreter, and DSO inputs. It excludes `/io/request`, the response inode, the root-only
+selected platform manifest. The file-vector digest is exact:
+
+```text
+invocationFileVectorDigest = digest(
+  str("remote-claw/e1b3-private-root-invocation-file-vector/v1") ||
+  uint(fileCount) ||
+  for each entry in bytewise path order:
+    str(path) || str(role) || uint(mode) || uint(length) || bytes(rawSha256)
+)
+fileCount = 5 + runtimeFileCount
+```
+
+The five fixed role mappings are `/io/data -> operation_data`,
+`/runtime/node -> runner_node`, `/runtime/program.mjs -> program`,
+`/runtime/target -> targetRole`, and `/tcb/gate-init -> gate_init`; `targetRole` is the exact derived
+`esbuild_native | opencode_native | front_door_bundle` value above. Each selected platform-manifest
+runtime file contributes its exact `guestPath` and uses its manifest `purpose` as the role,
+`elf_interpreter | shared_library | elf_interpreter_and_shared_library`. Paths, roles, modes, lengths,
+and hashes are derived from the already authenticated invocation/platform records and are never
+caller-selected. Thus the vector commits, in bytewise path order, exactly the immutable Node, program,
+target, data, gate, interpreter, and DSO inputs. It excludes `/io/request`, the response inode, the root-only
 resolver manifest/facts and temporary-inode control state, proc/dev/work state, and every directory;
 the copied runtime bytes themselves remain included. This avoids a manifest/request hash cycle: setup separately requires
 `/io/request` to equal the host capsule coordinate before launch, PID 1 authenticates and hashes the
