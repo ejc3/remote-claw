@@ -1,5 +1,5 @@
 import { readdir, readFile } from "node:fs/promises";
-import { dirname, resolve } from "node:path";
+import { dirname, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
@@ -7,6 +7,37 @@ const SOURCE_ROOT = resolve(fileURLToPath(new URL("../..", import.meta.url)));
 const STATE_ROOT = resolve(fileURLToPath(new URL(".", import.meta.url)));
 const PACKAGE_JSON = fileURLToPath(new URL("../../../package.json", import.meta.url));
 const PACKAGE_ROOT = dirname(PACKAGE_JSON);
+const REPOSITORY_ROOT = resolve(PACKAGE_ROOT, "../..");
+const FRONT_DOOR_PACKAGE_NAME = "@remote-claw/opencode-front-door";
+const FRONT_DOOR_PACKAGE_ROOT = resolve(REPOSITORY_ROOT, "packages/opencode-front-door");
+const PROOF_PACKAGE_NAME = "@remote-claw/opencode-native-proof";
+const PRODUCTION_PACKAGE_NAMES = Object.freeze([
+  "@remote-claw/cli",
+  "@remote-claw/clawsec",
+  "@remote-claw/web",
+]);
+const DEPENDENCY_FIELDS = Object.freeze([
+  "dependencies",
+  "optionalDependencies",
+  "peerDependencies",
+  "devDependencies",
+] as const);
+const RUNTIME_DEPENDENCY_FIELDS = Object.freeze([
+  "dependencies",
+  "optionalDependencies",
+  "peerDependencies",
+] as const);
+const FORBIDDEN_FRONT_DOOR_MANIFEST_FIELDS = Object.freeze([
+  "bin",
+  "main",
+  "exports",
+  "start",
+  "preinstall",
+  "install",
+  "postinstall",
+  "prepare",
+  "prepublishOnly",
+] as const);
 const ACTIVE_STATE_IMPORT_ALLOWLIST = new Map<string, ReadonlySet<string>>([
   [
     resolve(SOURCE_ROOT, "host/native/evidence.ts"),
@@ -131,6 +162,52 @@ function packageExportTargets(value: unknown): string[] {
   return [];
 }
 
+interface WorkspacePackageManifest {
+  readonly root: string;
+  readonly value: Record<string, unknown> & { readonly name: string };
+}
+
+function dependencyRecord(value: unknown): Readonly<Record<string, unknown>> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Readonly<Record<string, unknown>>)
+    : {};
+}
+
+async function workspacePackageManifests(): Promise<readonly WorkspacePackageManifest[]> {
+  const manifests: WorkspacePackageManifest[] = [];
+  for (const collection of ["packages", "apps", "tests", "spikes"] as const) {
+    const collectionRoot = resolve(REPOSITORY_ROOT, collection);
+    const entries = await readdir(collectionRoot, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const root = resolve(collectionRoot, entry.name);
+      let text: string;
+      try {
+        text = await readFile(resolve(root, "package.json"), "utf8");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+        throw error;
+      }
+      const value = JSON.parse(text) as Record<string, unknown>;
+      expect(typeof value.name, `${collection}/${entry.name}/package.json name`).toBe("string");
+      manifests.push({
+        root,
+        value: value as Record<string, unknown> & { readonly name: string },
+      });
+    }
+  }
+  return Object.freeze(manifests);
+}
+
+function importsFrom(source: string): readonly string[] {
+  const importSpecifier = /(?:\bfrom\s+|\bimport\s*(?:\(\s*)?|\brequire\s*\(\s*)["']([^"']+)["']/g;
+  return Object.freeze(
+    [...source.matchAll(importSpecifier)]
+      .map((match) => match[1])
+      .filter((specifier): specifier is string => specifier !== undefined),
+  );
+}
+
 describe("A1 host-state boundary", () => {
   it("has an exact direct-import surface for active runtime-owner modules", async () => {
     const activeFiles = (await sourceFiles(SOURCE_ROOT)).filter(
@@ -208,6 +285,81 @@ describe("A1 host-state boundary", () => {
     }
     for (const dormant of DORMANT_PRODUCTION_MODULES) {
       expect(visited, dormant).not.toContain(dormant);
+    }
+  });
+
+  it("keeps the dormant front-door package outside every production source and workspace graph", async () => {
+    const manifests = await workspacePackageManifests();
+    const byName = new Map(manifests.map((manifest) => [manifest.value.name, manifest]));
+    expect([...byName.keys()].filter((name) => name === FRONT_DOOR_PACKAGE_NAME)).toEqual([
+      FRONT_DOOR_PACKAGE_NAME,
+    ]);
+    const frontDoor = byName.get(FRONT_DOOR_PACKAGE_NAME);
+    expect(frontDoor?.root).toBe(FRONT_DOOR_PACKAGE_ROOT);
+    expect(frontDoor?.value.private).toBe(true);
+    for (const field of FORBIDDEN_FRONT_DOOR_MANIFEST_FIELDS) {
+      expect(
+        Object.hasOwn(frontDoor?.value ?? {}, field),
+        `${FRONT_DOOR_PACKAGE_NAME}.${field}`,
+      ).toBe(false);
+    }
+
+    for (const manifest of manifests) {
+      for (const field of DEPENDENCY_FIELDS) {
+        const dependencies = dependencyRecord(manifest.value[field]);
+        if (!Object.hasOwn(dependencies, FRONT_DOOR_PACKAGE_NAME)) continue;
+        expect(
+          [manifest.value.name, field],
+          `${manifest.value.name}.${field}.${FRONT_DOOR_PACKAGE_NAME}`,
+        ).toEqual([PROOF_PACKAGE_NAME, "devDependencies"]);
+      }
+    }
+
+    const visitedPackages = new Set<string>();
+    const pendingPackages = [...PRODUCTION_PACKAGE_NAMES];
+    while (pendingPackages.length > 0) {
+      const name = pendingPackages.pop();
+      if (name === undefined || visitedPackages.has(name)) continue;
+      visitedPackages.add(name);
+      const manifest = byName.get(name);
+      expect(manifest, `production workspace package ${name}`).toBeDefined();
+      for (const field of RUNTIME_DEPENDENCY_FIELDS) {
+        for (const dependencyName of Object.keys(dependencyRecord(manifest?.value[field]))) {
+          if (byName.has(dependencyName)) pendingPackages.push(dependencyName);
+        }
+      }
+    }
+    expect(visitedPackages).not.toContain(FRONT_DOOR_PACKAGE_NAME);
+
+    const productionSourceRoots = [
+      SOURCE_ROOT,
+      resolve(REPOSITORY_ROOT, "packages/clawsec/src"),
+      resolve(REPOSITORY_ROOT, "apps/web/app"),
+      resolve(REPOSITORY_ROOT, "apps/web/lib"),
+      resolve(REPOSITORY_ROOT, "apps/web/workflows"),
+    ];
+    const productionSourcePaths = (
+      await Promise.all(productionSourceRoots.map((root) => sourceFiles(root)))
+    )
+      .flat()
+      .filter((path) => !/\.(?:test|spec)\.[cm]?[jt]sx?$/.test(path));
+    for (const path of productionSourcePaths) {
+      const source = await readFile(path, "utf8");
+      for (const specifier of importsFrom(source)) {
+        const label = `${relative(REPOSITORY_ROOT, path)}: ${specifier}`;
+        if (
+          specifier === FRONT_DOOR_PACKAGE_NAME ||
+          specifier.startsWith(`${FRONT_DOOR_PACKAGE_NAME}/`)
+        ) {
+          expect.fail(`${label} reaches the dormant package by bare import`);
+        }
+        if (!specifier.startsWith(".")) continue;
+        const target = resolve(dirname(path), specifier.replace(/\.[cm]?[jt]sx?$/, ""));
+        expect(
+          target === FRONT_DOOR_PACKAGE_ROOT || target.startsWith(`${FRONT_DOOR_PACKAGE_ROOT}/`),
+          label,
+        ).toBe(false);
+      }
     }
   });
 });
