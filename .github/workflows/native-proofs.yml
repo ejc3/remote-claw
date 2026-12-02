@@ -3,19 +3,27 @@ name: Native retained proofs
 on:
   pull_request:
     paths:
+      - "packages/**"
+      - "apps/**"
       - "spikes/codex-multiclient/**"
       - "spikes/opencode-native/**"
+      - "package.json"
       - "pnpm-workspace.yaml"
       - "pnpm-lock.yaml"
-      - "package.json"
+      - ".gitattributes"
+      - "docs/**"
       - ".github/workflows/native-proofs.yml"
   push:
     paths:
+      - "packages/**"
+      - "apps/**"
       - "spikes/codex-multiclient/**"
       - "spikes/opencode-native/**"
+      - "package.json"
       - "pnpm-workspace.yaml"
       - "pnpm-lock.yaml"
-      - "package.json"
+      - ".gitattributes"
+      - "docs/**"
       - ".github/workflows/native-proofs.yml"
 
 permissions:
