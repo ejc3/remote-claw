@@ -22,6 +22,7 @@ const DRIVER_BYTES = readFileSync(DRIVER_PATH);
 const SOURCE_SCHEMA = "remote-claw/front-door-build-source-snapshot/v1";
 const RESULT_SCHEMA = "remote-claw/front-door-build-result/v1";
 const METAFILE_SCHEMA = "remote-claw/normalized-esbuild-metafile/v1";
+const NATIVE_ESBUILD_BYTES = Buffer.from([0x7f, 0x45, 0x4c, 0x46, 1]);
 
 class Writer {
   chunks = [];
@@ -100,14 +101,14 @@ function sourceSnapshot(files) {
   return writer.finish();
 }
 
-function anonymousReadOnlyCapsule(bytes) {
+function anonymousReadOnlyCapsule(bytes, mode = 0o600) {
   const flags = 0x400000 | constants.O_DIRECTORY | 0x2 | 0x80000;
   const expectedFlags = process.arch === "arm64" ? 0x484002 : 0x490002;
   assert.equal(flags, expectedFlags);
-  const writerFd = openSync("/tmp", flags, 0o600);
+  const writerFd = openSync("/tmp", flags, mode);
   let readerFd;
   try {
-    fchmodSync(writerFd, 0o600);
+    fchmodSync(writerFd, mode);
     let offset = 0;
     while (offset < bytes.length) {
       const count = writeSync(writerFd, bytes, offset, bytes.length - offset, offset);
@@ -122,41 +123,39 @@ function anonymousReadOnlyCapsule(bytes) {
   return readerFd;
 }
 
-function withInputCapsules(apiBytes, snapshotBytes, callback) {
-  const apiFd = anonymousReadOnlyCapsule(apiBytes);
+function withBuildInputs(apiBytes, snapshotBytes, callback) {
+  const directory = mkdtempSync(join(tmpdir(), "remote-claw-build-input-"));
+  const apiPath = join(directory, "main.js");
+  const nativePath = join(directory, "esbuild");
+  writeFileSync(apiPath, apiBytes, { mode: 0o444 });
+  writeFileSync(nativePath, NATIVE_ESBUILD_BYTES, { mode: 0o555 });
+  const apiFd = openSync(apiPath, constants.O_RDONLY | 0x80000);
   const snapshotFd = anonymousReadOnlyCapsule(snapshotBytes);
+  const nativeFd = openSync(nativePath, constants.O_RDONLY | 0x80000);
   try {
-    return callback(apiFd, snapshotFd);
+    return callback({ apiFd, snapshotFd, nativeFd, directory });
   } finally {
     closeSync(apiFd);
     closeSync(snapshotFd);
+    closeSync(nativeFd);
+    rmSync(directory, { recursive: true, force: true });
   }
 }
 
 function exactBuildEnvironment() {
   const environment = Object.create(null);
-  environment.ESBUILD_BINARY_PATH = "/runtime/target";
+  environment.ESBUILD_BINARY_PATH = "/proc/self/fd/5";
   environment.ESBUILD_WORKER_THREADS = "0";
   return environment;
 }
 
 function invokeInner(apiBytes, snapshotBytes, environment = exactBuildEnvironment()) {
-  return withInputCapsules(apiBytes, snapshotBytes, (apiFd, snapshotFd) =>
-    spawnSync(process.execPath, ["--input-type=module", "-"], {
-      cwd: "/",
-      env: environment,
-      input: DRIVER_BYTES,
-      encoding: null,
-      shell: false,
-      maxBuffer: 9_500_000,
-      stdio: ["pipe", "pipe", "pipe", apiFd, snapshotFd],
-    }),
+  return withBuildInputs(apiBytes, snapshotBytes, ({ apiFd, snapshotFd, nativeFd }) =>
+    spawnInnerWithFds([apiFd, snapshotFd, nativeFd], environment),
   );
 }
 
-function spawnInnerWithFds(apiFd, snapshotFd, environment = exactBuildEnvironment()) {
-  const stdio = ["pipe", "pipe", "pipe", apiFd];
-  if (snapshotFd !== undefined) stdio.push(snapshotFd);
+function spawnInnerWithFds(inputFds, environment = exactBuildEnvironment()) {
   return spawnSync(process.execPath, ["--input-type=module", "-"], {
     cwd: "/",
     env: environment,
@@ -164,25 +163,18 @@ function spawnInnerWithFds(apiFd, snapshotFd, environment = exactBuildEnvironmen
     encoding: null,
     shell: false,
     maxBuffer: 9_500_000,
-    stdio,
+    stdio: ["pipe", "pipe", "pipe", ...inputFds],
   });
 }
 
-function invokeInnerWithLinkedFiles(apiBytes, snapshotBytes) {
-  const directory = mkdtempSync(join(tmpdir(), "remote-claw-linked-build-input-"));
-  const apiPath = join(directory, "main.js");
-  const snapshotPath = join(directory, "snapshot.bin");
-  writeFileSync(apiPath, apiBytes, { mode: 0o600 });
-  writeFileSync(snapshotPath, snapshotBytes, { mode: 0o600 });
-  const apiFd = openSync(apiPath, constants.O_RDONLY | 0x80000);
-  const snapshotFd = openSync(snapshotPath, constants.O_RDONLY | 0x80000);
-  try {
-    return spawnInnerWithFds(apiFd, snapshotFd);
-  } finally {
-    closeSync(apiFd);
-    closeSync(snapshotFd);
-    rmSync(directory, { recursive: true, force: true });
-  }
+function assertRejected(child, label) {
+  assert.notEqual(child.status, 0, `${label}: unexpectedly succeeded`);
+  assert.equal(child.stdout.length, 0, `${label}: emitted build bytes`);
+  assert.equal(
+    child.stderr.toString(),
+    "remote-claw build driver rejected input\n",
+    `${label}: diagnostic differs`,
+  );
 }
 
 const DEPENDENCY_BYTES = Buffer.from('export const value = "safe";\n');
@@ -197,7 +189,7 @@ const SNAPSHOT_BYTES = sourceSnapshot([
 function fakeEsbuildApi(options = {}) {
   const forbiddenRequire = options.forbiddenRequire ?? false;
   return Buffer.from(String.raw`
-${forbiddenRequire ? 'require("worker_threads");' : 'const fs = require("fs"); if (typeof fs.readFileSync !== "function") throw new Error("bad fs");'}
+${forbiddenRequire ? 'require("worker_threads");' : 'const fs = require("fs"); if (typeof fs.readFileSync !== "function" || !fs.fstatSync(5).isFile()) throw new Error("bad fs");'}
 module.exports.build = async function build(recipe) {
   const callbacks = {};
   recipe.plugins[0].setup({
@@ -300,34 +292,81 @@ test("the exact inherited-FD inner build emits one canonical bounded result", ()
   normalized.finish();
 });
 
-test("the inner build rejects inherited environment and forbidden require surfaces", () => {
+test("the inner build rejects environment, module, and descriptor ABI drift", () => {
   const inherited = exactBuildEnvironment();
   inherited.NODE_OPTIONS = "--trace-warnings";
-  const environmentChild = invokeInner(fakeEsbuildApi(), SNAPSHOT_BYTES, inherited);
-  assert.notEqual(environmentChild.status, 0);
-  assert.equal(environmentChild.stdout.length, 0);
+  assertRejected(invokeInner(fakeEsbuildApi(), SNAPSHOT_BYTES, inherited), "inherited environment");
 
-  const requireChild = invokeInner(fakeEsbuildApi({ forbiddenRequire: true }), SNAPSHOT_BYTES);
-  assert.notEqual(requireChild.status, 0);
-  assert.equal(requireChild.stdout.length, 0);
+  const wrongBinaryPath = exactBuildEnvironment();
+  wrongBinaryPath.ESBUILD_BINARY_PATH = "/runtime/target";
+  assertRejected(
+    invokeInner(fakeEsbuildApi(), SNAPSHOT_BYTES, wrongBinaryPath),
+    "wrong binary path",
+  );
 
-  const linkedChild = invokeInnerWithLinkedFiles(fakeEsbuildApi(), SNAPSHOT_BYTES);
-  assert.notEqual(linkedChild.status, 0);
-  assert.equal(linkedChild.stdout.length, 0);
+  const reversedEnvironment = Object.create(null);
+  reversedEnvironment.ESBUILD_WORKER_THREADS = "0";
+  reversedEnvironment.ESBUILD_BINARY_PATH = "/proc/self/fd/5";
+  assertRejected(
+    invokeInner(fakeEsbuildApi(), SNAPSHOT_BYTES, reversedEnvironment),
+    "reversed environment",
+  );
 
-  withInputCapsules(fakeEsbuildApi(), SNAPSHOT_BYTES, (apiFd, snapshotFd) => {
-    const swappedChild = spawnInnerWithFds(snapshotFd, apiFd);
-    assert.notEqual(swappedChild.status, 0);
-    assert.equal(swappedChild.stdout.length, 0);
+  assertRejected(
+    invokeInner(fakeEsbuildApi({ forbiddenRequire: true }), SNAPSHOT_BYTES),
+    "forbidden require",
+  );
 
-    const aliasedChild = spawnInnerWithFds(apiFd, apiFd);
-    assert.notEqual(aliasedChild.status, 0);
-    assert.equal(aliasedChild.stdout.length, 0);
-
-    const missingChild = spawnInnerWithFds(apiFd, undefined);
-    assert.notEqual(missingChild.status, 0);
-    assert.equal(missingChild.stdout.length, 0);
-  });
+  withBuildInputs(
+    fakeEsbuildApi(),
+    SNAPSHOT_BYTES,
+    ({ apiFd, snapshotFd, nativeFd, directory }) => {
+      const anonymousApiFd = anonymousReadOnlyCapsule(fakeEsbuildApi(), 0o444);
+      const anonymousNativeFd = anonymousReadOnlyCapsule(NATIVE_ESBUILD_BYTES, 0o555);
+      const nonExecutablePath = join(directory, "not-executable");
+      const writableExecutablePath = join(directory, "writable-executable");
+      writeFileSync(nonExecutablePath, NATIVE_ESBUILD_BYTES, { mode: 0o444 });
+      writeFileSync(writableExecutablePath, NATIVE_ESBUILD_BYTES, { mode: 0o755 });
+      const nonExecutableFd = openSync(nonExecutablePath, constants.O_RDONLY | 0x80000);
+      const writableExecutableFd = openSync(writableExecutablePath, constants.O_RDWR | 0x80000);
+      const offsetExecutableFd = openSync(join(directory, "esbuild"), constants.O_RDONLY | 0x80000);
+      const directoryFd = openSync(directory, constants.O_RDONLY | constants.O_DIRECTORY | 0x80000);
+      const nullFd = openSync("/dev/null", constants.O_RDONLY | 0x80000);
+      readFileSync(offsetExecutableFd);
+      try {
+        const cases = [
+          ["missing FD 3", ["ignore", snapshotFd, nativeFd]],
+          ["missing FD 4", [apiFd, "ignore", nativeFd]],
+          ["missing FD 5", [apiFd, snapshotFd]],
+          ["extra regular FD 6", [apiFd, snapshotFd, nativeFd, nativeFd]],
+          ["extra directory FD 6", [apiFd, snapshotFd, nativeFd, directoryFd]],
+          ["extra null FD 6", [apiFd, snapshotFd, nativeFd, nullFd]],
+          ["swapped FD 3 and FD 4", [snapshotFd, apiFd, nativeFd]],
+          ["swapped FD 3 and FD 5", [nativeFd, snapshotFd, apiFd]],
+          ["swapped FD 4 and FD 5", [apiFd, nativeFd, snapshotFd]],
+          ["aliased FD 3 and FD 4", [apiFd, apiFd, nativeFd]],
+          ["aliased FD 3 and FD 5", [apiFd, snapshotFd, apiFd]],
+          ["aliased FD 4 and FD 5", [apiFd, snapshotFd, snapshotFd]],
+          ["unlinked FD 3", [anonymousApiFd, snapshotFd, nativeFd]],
+          ["unlinked FD 5", [apiFd, snapshotFd, anonymousNativeFd]],
+          ["non-executable FD 5", [apiFd, snapshotFd, nonExecutableFd]],
+          ["writable FD 5", [apiFd, snapshotFd, writableExecutableFd]],
+          ["nonzero-offset FD 5", [apiFd, snapshotFd, offsetExecutableFd]],
+        ];
+        for (const [label, inputFds] of cases) {
+          assertRejected(spawnInnerWithFds(inputFds), label);
+        }
+      } finally {
+        closeSync(anonymousApiFd);
+        closeSync(anonymousNativeFd);
+        closeSync(nonExecutableFd);
+        closeSync(writableExecutableFd);
+        closeSync(offsetExecutableFd);
+        closeSync(directoryFd);
+        closeSync(nullFd);
+      }
+    },
+  );
 });
 
 test("every non-build invocation is rejected without output", () => {

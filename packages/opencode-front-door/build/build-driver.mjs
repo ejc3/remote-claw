@@ -28,7 +28,8 @@ const MAX_SOURCE_SNAPSHOT_BYTES = 8_519_680;
 const MAX_BUNDLE_BYTES = 8_388_608;
 const MAX_METAFILE_BYTES = 1_048_576;
 const MAX_BUILD_RESULT_BYTES = 9_500_000;
-const MAX_ESBUILD_JS_BYTES = 16_777_216;
+const MAX_ESBUILD_JS_BYTES = 1_048_576;
+const MAX_NATIVE_ESBUILD_BYTES = 268_435_456;
 const LINUX_O_CLOEXEC = 0x80000;
 
 const ENTRY_MODULE_ID = "src/front-door.ts";
@@ -261,9 +262,10 @@ function requireReadOnlyRegularFdAtZero(fd) {
   return stat;
 }
 
-function requireNoInheritedDescriptors(requiredDescriptors) {
+function requireExactBuildDescriptors(requiredDescriptors) {
   const required = new Set(requiredDescriptors);
   const observed = new Set();
+  const nodePrivate = [];
   for (const entry of fs.readdirSync("/proc/self/fd", { encoding: "utf8" })) {
     assert(/^(0|[1-9][0-9]*)$/.test(entry), "descriptor inventory is malformed");
     const fd = Number(entry);
@@ -279,9 +281,68 @@ function requireNoInheritedDescriptors(requiredDescriptors) {
     const flagsMatch = /(?:^|\n)flags:\t([0-7]+)(?:\n|$)/.exec(infoText);
     assert(flagsMatch !== null, "descriptor flags are malformed");
     const flags = Number.parseInt(flagsMatch[1], 8);
-    assert((flags & LINUX_O_CLOEXEC) !== 0, "an extra inherited descriptor survived exec");
+    assert((flags & LINUX_O_CLOEXEC) !== 0, "unexpected descriptor is not Node-private");
+    const stat = fs.fstatSync(fd, { bigint: true });
+    const link = fs.readlinkSync(`/proc/self/fd/${fd}`, "utf8");
+    assertScalarString(link);
+    nodePrivate.push(Object.freeze({ fd, flags, stat, link }));
   }
   for (const fd of required) assert(observed.has(fd), `required FD ${fd} is absent`);
+
+  /*
+   * Pinned Node creates only these CLOEXEC libuv handles before this module
+   * runs. This is descriptor-shape validation, not a process-isolation claim.
+   * Any unexpected regular, block, directory, or socket descriptor rejects.
+   */
+  const anonymousCounts = new Map([
+    ["anon_inode:[eventpoll]", 0],
+    ["anon_inode:[eventfd]", 0],
+    ["anon_inode:[io_uring]", 0],
+  ]);
+  const pipes = new Map();
+  const nullStat = fs.statSync("/dev/null", { bigint: true });
+  let nullCount = 0;
+  for (const descriptor of nodePrivate) {
+    if (descriptor.stat.isFIFO()) {
+      assert(/^pipe:\[[1-9][0-9]*\]$/.test(descriptor.link), "Node-private pipe is malformed");
+      const pair = pipes.get(descriptor.link) ?? [];
+      pair.push(descriptor.flags & 3);
+      pipes.set(descriptor.link, pair);
+      continue;
+    }
+    if (descriptor.stat.isCharacterDevice()) {
+      assert(
+        descriptor.link === "/dev/null" &&
+          descriptor.stat.dev === nullStat.dev &&
+          descriptor.stat.ino === nullStat.ino &&
+          descriptor.stat.rdev === nullStat.rdev &&
+          (descriptor.flags & 3) === 0,
+        "Node-private null descriptor differs",
+      );
+      nullCount += 1;
+      continue;
+    }
+    const expectedCount = anonymousCounts.get(descriptor.link);
+    assert(expectedCount !== undefined, "unexpected inherited descriptor survived exec");
+    assert((descriptor.flags & 3) === 2, "Node-private anonymous descriptor differs");
+    anonymousCounts.set(descriptor.link, expectedCount + 1);
+  }
+  assert(nodePrivate.length === 18, "Node-private descriptor count differs");
+  assert(pipes.size === 4, "Node-private pipe count differs");
+  for (const accessModes of pipes.values()) {
+    accessModes.sort((left, right) => left - right);
+    assert(
+      accessModes.length === 2 && accessModes[0] === 0 && accessModes[1] === 1,
+      "Node-private pipe pair differs",
+    );
+  }
+  assert(nullCount === 1, "Node-private null descriptor count differs");
+  assert(
+    anonymousCounts.get("anon_inode:[eventpoll]") === 3 &&
+      anonymousCounts.get("anon_inode:[eventfd]") === 3 &&
+      anonymousCounts.get("anon_inode:[io_uring]") === 3,
+    "Node-private anonymous descriptor count differs",
+  );
 }
 
 function requireDistinctFiles(left, right, message) {
@@ -734,20 +795,23 @@ async function runInnerBuild() {
       environmentKeys[1] === "ESBUILD_WORKER_THREADS",
     "inner build environment differs",
   );
-  assert(process.env.ESBUILD_BINARY_PATH === "/runtime/target", "esbuild target path differs");
+  assert(process.env.ESBUILD_BINARY_PATH === "/proc/self/fd/5", "esbuild target path differs");
   assert(process.env.ESBUILD_WORKER_THREADS === "0", "esbuild workers must be disabled");
-  requireNoInheritedDescriptors([0, 1, 2, 3, 4]);
+  requireExactBuildDescriptors([0, 1, 2, 3, 4, 5]);
   const jsStat = requireReadOnlyRegularFdAtZero(3);
   const snapshotStat = requireReadOnlyRegularFdAtZero(4);
+  const nativeStat = requireReadOnlyRegularFdAtZero(5);
+  assert(jsStat.nlink > 0n, "esbuild JS input is not the held linked toolchain file");
   assert(
-    jsStat.nlink === 0n && Number(jsStat.mode & 0o777n) === 0o600,
-    "esbuild JS input is not an anonymous 0600 capsule",
-  );
-  assert(
-    snapshotStat.nlink === 0n && Number(snapshotStat.mode & 0o777n) === 0o600,
-    "source snapshot input is not an anonymous 0600 capsule",
+    nativeStat.nlink > 0n &&
+      nativeStat.size > 0n &&
+      nativeStat.size <= BigInt(MAX_NATIVE_ESBUILD_BYTES) &&
+      (nativeStat.mode & 0o111n) !== 0n,
+    "native esbuild input is not a held executable",
   );
   requireDistinctFiles(jsStat, snapshotStat, "build inputs must not alias");
+  requireDistinctFiles(jsStat, nativeStat, "build inputs must not alias");
+  requireDistinctFiles(snapshotStat, nativeStat, "build inputs must not alias");
   const esbuildJsBytes = readBounded(3, MAX_ESBUILD_JS_BYTES);
   const sourceSnapshotBytes = readBounded(4, MAX_SOURCE_SNAPSHOT_BYTES);
   assert(esbuildJsBytes.byteLength > 0, "esbuild JS API is empty");
